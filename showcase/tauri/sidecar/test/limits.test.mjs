@@ -1,6 +1,6 @@
 // Usage limits (limits.mjs): spotting a limit, when it resets, and which model is free. Run: npm test
 import assert from 'node:assert/strict';
-import { COOLDOWN, becauseOf, createLimits, firstFree, limitKey, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
+import { COOLDOWN, becauseOf, createLimits, editBackups, firstFree, limitKey, soonestFree, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
 
 const now = new Date(2026, 10, 16, 14, 30, 0).getTime(); // 2:30 pm, local
 const HOUR = 3600_000, MIN = 60_000;
@@ -152,5 +152,31 @@ assert.equal(limitKey('limit', 'gemini', 'gemini-3.6-flash'), 'gemini:gemini-3.6
 assert.equal(limitKey('limit', 'local', 'local:nvidia/x'), 'local:local:nvidia/x');
 assert.equal(limitKey('auth', 'gemini', 'gemini-3.6-flash'), 'gemini');
 assert.equal(limitKey('limit', 'anthropic', 'claude-haiku-5-5'), 'anthropic');
+
+// All at their limit: wait for the first one back, only when it's soon and waiting can help
+{
+  const lim = createLimits({ now: () => now });
+  const a = { provider: 'gemini', spec: 'gemini:a' }, b = { provider: 'local', spec: 'local:b' };
+  lim.mark('gemini:a', now + 2 * MIN); lim.mark('local:b', now + MIN);
+  assert.equal(soonestFree([a, b], lim, now, 3 * MIN), now + MIN);
+  lim.clear('local:b'); assert.equal(soonestFree([a, b], lim, now, 3 * MIN), now);
+  lim.mark('local:b', now + HOUR); assert.equal(soonestFree([a, b], lim, now, MIN), null);
+  lim.mark('gemini', now + MIN, 'auth'); assert.equal(soonestFree([a], lim, now, 3 * MIN), null);
+}
+
+// The backup list: add, remove and move up, the effort level going with its model
+{
+  let r = editBackups(['', ''], {}, { set: [1, 'x:1'] });
+  r = editBackups(r.fallbacks, r.efforts, { set: [2, 'x:2'] });
+  r = editBackups(r.fallbacks, r.efforts, { set: [3, 'x:3'] });
+  assert.deepEqual(r.fallbacks, ['x:1', 'x:2', 'x:3']);
+  r = editBackups(r.fallbacks, { ...r.efforts, backup3: 'high' }, { up: 3 });
+  assert.deepEqual(r.fallbacks, ['x:1', 'x:3', 'x:2']);
+  assert.equal(r.efforts.backup2, 'high');
+  r = editBackups(r.fallbacks, r.efforts, { set: [1, ''] });
+  assert.deepEqual(r.fallbacks, ['x:3', 'x:2']);
+  assert.equal(r.efforts.backup1, 'high');
+  assert.equal(r.efforts.backup3, '');
+}
 
 console.log('limits tests: passed');

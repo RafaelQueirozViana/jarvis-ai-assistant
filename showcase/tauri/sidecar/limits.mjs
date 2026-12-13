@@ -140,6 +140,38 @@ export function firstFree(order, limits) {
   return { pick: null, skipped };
 }
 
+/** When the first of `order` is free again (epoch ms), if that's within `maxWait` and it was a passing limit; else null. */
+export function soonestFree(order, limits, now, maxWait) {
+  let best = null;
+  for (const p of order) {
+    const keys = [p.spec, p.provider].filter((k) => limits.isLimited(k));
+    if (!keys.length) return now;
+    if (keys.some((k) => !['limit', 'busy'].includes(limits.kind(k)))) continue; // no credit or a bad key: waiting won't help
+    const at = Math.max(...keys.map((k) => limits.until(k)));
+    if (at - now <= maxWait && (best == null || at < best)) best = at;
+  }
+  return best;
+}
+
+export const MAX_BACKUPS = 12;
+/**
+ * The backup list after a change from the panel, each model keeping its effort level ('backupN' follows its place).
+ * set: [n, spec] puts spec in place n (one past the end adds it; '' removes it). up: n swaps it with the one above.
+ */
+export function editBackups(fallbacks, efforts, { set, up }) {
+  const rows = (fallbacks ?? []).map((spec, i) => ({ spec, effort: efforts?.[`backup${i + 1}`] ?? '' })).filter((r) => r.spec);
+  if (set) {
+    const [n, spec] = set, i = Math.min(n - 1, rows.length);
+    if (!spec) rows.splice(i, 1);
+    else if (rows[i]?.spec !== spec) rows[i] = { spec, effort: '' };
+  }
+  if (up > 1 && up <= rows.length) [rows[up - 2], rows[up - 1]] = [rows[up - 1], rows[up - 2]];
+  rows.length = Math.min(rows.length, MAX_BACKUPS);
+  const next = { ...efforts };
+  for (let i = 0; i < MAX_BACKUPS; i++) next[`backup${i + 1}`] = rows[i]?.effort ?? '';
+  return { fallbacks: rows.map((r) => r.spec), efforts: next };
+}
+
 /** "4:10 pm", or "tomorrow 9:00 am" past midnight: for telling the user when it resets. */
 export function untilWords(ms, now = Date.now()) {
   if (!Number.isFinite(ms)) return '';

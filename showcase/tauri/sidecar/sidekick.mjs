@@ -50,7 +50,7 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
-import { PER_MINUTE_PLATFORMS, becauseOf, createLimits, firstFree, isQuota, limitFrom, limitKey, untilWords } from './limits.mjs';
+import { PER_MINUTE_PLATFORMS, becauseOf, createLimits, editBackups, MAX_BACKUPS, firstFree, isQuota, limitFrom, limitKey, soonestFree, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
@@ -136,7 +136,7 @@ const DEFAULTS = {
   delegate: 'ask', // 'ask': hand work to subagents only when they ask for an agent or background work; 'auto': also by itself
   crew: {}, // the model picked for each specialist ('provider:model'); one with none follows hybrid models if they are on
   backups: false, // the master switch for backup models when one is at its limit or unavailable
-  fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
+  fallbacks: [], // backup models, in order (as many as they like, up to MAX_BACKUPS), for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
@@ -576,7 +576,7 @@ const defaultSpecPick = () => { const d = defaultPick ?? { provider: config.prov
 /** The default, then the backups they set, in order: the models a request falls back through. */
 function chainOrder() {
   const out = [defaultSpecPick()];
-  if (config.backups) (config.fallbacks ?? []).slice(0, 2).forEach((s, i) => { const h = parseSpec(s); if (h && runnableSpec(h.provider, h.model)) out.push(pickOf(h.provider, h.model, `backup${i + 1}`)); });
+  if (config.backups) (config.fallbacks ?? []).forEach((s, i) => { const h = parseSpec(s); if (h && runnableSpec(h.provider, h.model)) out.push(pickOf(h.provider, h.model, `backup${i + 1}`)); });
   return out;
 }
 const slotOf = (spec) => chainOrder().find((c) => c.spec === spec)?.slot ?? JOB_KINDS.find((j) => parseSpec(config.heavy?.[j.kind])?.spec === spec)?.kind ?? null;
@@ -600,6 +600,18 @@ function otherModelFree(kind) {
   const spec = `${config.provider}:${config.model}`, key = limitKey(kind, config.provider, config.model);
   return chainOrder().some((c) => c.spec !== spec && c.spec !== key && c.provider !== key && !limits.isLimited(c.spec) && !limits.isLimited(c.provider));
 }
+
+// Every model at its limit: the request waits for the first one back (when that's soon), then carries on by itself.
+const MAX_WAITS = 3, MAX_WAIT_MS = 3 * 60_000;
+let waiting = null; // the timer of the request that's waiting
+function cancelWait(why) {
+  if (!waiting) return false;
+  clearTimeout(waiting); waiting = null; retryInfo = null;
+  logLine('wait_cancelled', { by: why });
+  return true;
+}
+/** Each model in line once, plus the waits: a request never bounces between models forever. */
+const maxRetries = () => chainOrder().length + MAX_WAITS;
 
 function routeTo(pick) {
   if (routed?.spec === pick.spec) { routed = pick; return false; }
@@ -652,7 +664,8 @@ function routeForTurn(text) {
   const was = getModel(prev.split(':').slice(1).join(':'))?.name ?? prev;
   // Why the model they hoped for isn't answering: its limit, or it can't be used (sign-in, key, reach, not on the account).
   const because = (kind, from, untilText) => (isQuota(kind) ? { reason: 'limit', from, untilText } : { reason: 'unavailable', from, untilText, because: becauseOf(kind) });
-  if (retryInfo) return because(retryInfo.kind, retryInfo.from, retryInfo.untilText);
+  // The same model again after a wait: nobody is taking over, so there's nothing to tell it.
+  if (retryInfo) return pick.spec === retryInfo.spec ? null : because(retryInfo.kind, retryInfo.from, retryInfo.untilText);
   if (skipped.length && pick.spec !== prev) {
     const sk = skipped[0], info = limits.infoFor(sk);
     return because(info?.kind ?? 'limit', modelName(sk.model), untilWords(info?.until));
@@ -997,7 +1010,7 @@ async function agentModel(override) {
   // background agent still starts on the next model instead of failing the launch.
   const order = [want, ...chainOrder()];
   let use = null, slot = null, cc = null, failure = null;
-  for (let tries = 0; tries < 4 && !use; tries++) {
+  for (let tries = 0, max = order.length; tries <= max && !use; tries++) {
     const { pick } = firstFree(order, limits), cand = pick ?? (tries === 0 || !failure ? defaultSpecPick() : null);
     if (!cand) break;
     const sl = want && cand.spec === want.spec ? (want.slot ?? slotOf(want.spec)) : cand.slot;
@@ -1077,6 +1090,7 @@ let credsBaseUrl;
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
+  if (!String(text).startsWith('(')) cancelWait('new request'); // they asked something else: the old request is dropped
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter)).catch((e) => console.error('prompt', e))
@@ -1169,7 +1183,7 @@ async function onListCard(part, m) {
   logLine('list_card', { part, op });
 }
 // Every way a request is cancelled is logged with what did it, so a reply that never came can be traced.
-function interruptQuietly(by) { if (busy) { quiet = true; logLine('stopped', { by }); controller?.abort(); } }
+function interruptQuietly(by) { if (by === 'live') cancelWait(by); if (busy) { quiet = true; logLine('stopped', { by }); controller?.abort(); } }
 
 // The live block is per-call state, not conversation: never save it.
 const withoutLive = (msgs) => msgs.map((m) => {
@@ -1463,7 +1477,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
-  const retrying = retryInfo?.text === text ? retryInfo : null, retryCount = retrying?.count ?? 0;
+  const retrying = retryInfo?.text === text ? retryInfo : null, retryCount = retrying?.count ?? 0, waits = retrying?.waits ?? 0;
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
@@ -1565,7 +1579,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       // At a rate limit the library waits and retries the same model, up to 10 times: move on instead if one is free.
-      if (e.type === 'retry' && e.reason === 'rate_limit' && fallbackOn() && retryCount < 2 && otherModelFree('limit')) {
+      if (e.type === 'retry' && e.reason === 'rate_limit' && fallbackOn() && retryCount < maxRetries() && (otherModelFree('limit') || (turnWords && waits < MAX_WAITS))) {
         switched = true;
         ctl.abort();
         throw Object.assign(new Error('429 rate limit'), e.delayMs > 2000 ? { resetsAt: (Date.now() + e.delayMs) / 1000 } : {});
@@ -1659,8 +1673,14 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (lim) {
       limits.mark(limitKey(lim.kind, config.provider, config.model), lim.until, lim.kind);
       logLine('limit', { provider: config.provider, model: config.model, kind: lim.kind, until: lim.until });
-      if (retryCount < 2 && firstFree(chainOrder(), limits).pick) {
-        retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, from: modelName(config.model), untilText: untilWords(lim.until), kind: lim.kind, count: retryCount + 1, acted } };
+      const again = { text, image, note, byVoice, listenAfter, news, info: { text, spec: `${config.provider}:${config.model}`, from: modelName(config.model), untilText: untilWords(lim.until), kind: lim.kind, count: retryCount + 1, waits, acted } };
+      if (retryCount < maxRetries()) {
+        if (firstFree(chainOrder(), limits).pick) retryNext = again;
+        // Only their own requests wait: reminders and news come round again by themselves.
+        else if (turnWords && !waiting && waits < MAX_WAITS) {
+          const at = soonestFree(chainOrder(), limits, Date.now(), MAX_WAIT_MS);
+          if (at) { retryNext = { ...again, waitMs: Math.max(0, at - Date.now()) + 1000 }; retryNext.info.waits++; }
+        }
       }
     }
     if (retryNext) ui({ kind: 'agent', e: { type: 'done' } });
@@ -1686,8 +1706,19 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     menu();
   }
   if (retryNext) {
-    const r = retryNext; retryNext = null; retryInfo = r.info;
-    enqueue(r.text, { image: r.image, note: r.note, byVoice: r.byVoice, listenAfter: r.listenAfter, news: r.news });
+    const r = retryNext; retryNext = null;
+    const go = () => {
+      waiting = null; retryInfo = r.info;
+      enqueue(r.text, { image: r.image, note: r.note, byVoice: r.byVoice, listenAfter: r.listenAfter, news: r.news });
+    };
+    if (!r.waitMs) go();
+    else {
+      // The timer is set before speaking, so Stop works from the start.
+      waiting = setTimeout(() => { if (busy) waiting = setTimeout(go, 5000); else go(); }, r.waitMs);
+      logLine('wait', { ms: r.waitMs });
+      speakLine(`All my models are at their limit. I'll carry on in about ${Math.ceil(r.waitMs / 1000)} seconds. Press Stop to cancel.`, 'concerned');
+      menu();
+    }
   }
 }
 const STALL_MS = 120_000;
@@ -2250,7 +2281,7 @@ function menu() {
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
-    { id: 'stop', label: 'Stop', enabled: busy },
+    { id: 'stop', label: 'Stop', enabled: busy || !!waiting },
     { id: 'diagnostics', label: 'Save Diagnostics…', enabled: !diagnosing },
     ...(update.available ? [{ sep: true }, { id: 'install_update', label: update.page ? `Get Jarvis ${update.available}…` : update.installing ? `Installing ${update.available}…` : `Install Update ${update.available} and Restart`, enabled: !update.installing }] : []),
     { sep: true },
@@ -2366,7 +2397,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => isQuota(l.kind) || l.kind === 'busy').map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.slice(l.key.indexOf(':') + 1)), until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: (config.fallbacks ?? []).filter((s) => parseSpec(s)), max: MAX_BACKUPS, limited: limits.list().filter((l) => isQuota(l.kind) || l.kind === 'busy').map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.slice(l.key.indexOf(':') + 1)), until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -2530,8 +2561,9 @@ function switchVoiceMode(mode) {
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
-  else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'stop') { if (cancelWait('stop')) { say('Okay, stopping.'); menu(); } const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'new') {
+    cancelWait('new conversation');
     endIntro();
     freshSession('new'); menu();
     say('Fresh start. What are we doing?', 'happy');
@@ -2576,10 +2608,13 @@ async function onMenu(id, via) {
     config.efforts = { ...config.efforts, [slot]: level }; agent = null; saveConfig(); menu();
   }
   // Backup models, in order, for when a platform is at its limit.
-  else if (/^fallback_[12]:/.test(id)) {
-    const n = Number(id[9]), spec = id.slice(11), h = parseSpec(spec);
+  else if (/^fallback_\d+:/.test(id)) {
+    const [, n, spec] = id.match(/^fallback_(\d+):(.*)$/s), h = parseSpec(spec);
     if (spec && !(h && runnableSpec(h.provider, h.model))) return;
-    const f = [config.fallbacks?.[0] ?? '', config.fallbacks?.[1] ?? '']; f[n - 1] = spec; config.fallbacks = f; saveConfig(); menu();
+    Object.assign(config, editBackups(config.fallbacks, config.efforts, { set: [Number(n), spec] })); routeBack(); agent = null; saveConfig(); menu();
+  }
+  else if (/^fallbackup:\d+$/.test(id)) {
+    Object.assign(config, editBackups(config.fallbacks, config.efforts, { up: Number(id.slice(11)) })); routeBack(); agent = null; saveConfig(); menu();
   }
   // Hybrid models: one model per kind of heavy job ('' = the default), or all of them at once.
   else if (/^heavy_(computer|code|agents|draw|web):/.test(id)) {

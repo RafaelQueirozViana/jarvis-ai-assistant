@@ -550,7 +550,7 @@
   // Max and Ultra can take a minute before the first word (GPT-6.2 Sol on Max: 37-52 s), so the hint says so.
   const effortNote = (level) => (level === 'max' || level === 'ultra' ? 'Much slower: answers can take a minute.' : EFFORT_HINT);
   const effortHint = () => el('p', { className: 'why wrap effort-hint', textContent: EFFORT_HINT });
-  // The Effort slider for a slot ('default', a job kind, 'backup1' or 'backup2') running `value` ('provider:modelId').
+  // The Effort slider for a slot ('default', a job kind, or 'backupN') running `value` ('provider:modelId').
   // Nothing when no model is chosen; a note when the model can't think. hint: show the explanation under it.
   function effortRow(slot, value, hint = false) {
     const m = findModel(value);
@@ -630,30 +630,36 @@
           modelSelect(`${j.label} model`, `heavy_${j.kind}`, j.value, 'Default model', (sel) => act(`heavy_${j.kind}:${sel.value}`))),
         j.value ? effortRow(j.kind, j.value) : null)) : null);
   }
-  // If a limit is reached: up to two backup models, tried in order when a model hits its limit. Shown once an account
-  // is signed in. state.fallbacks.slots are the first and second backup ('' or 'provider:modelId').
+  // If a limit is reached: backup models, as many as they like, tried in order. Shown once an account is signed in.
+  // state.fallbacks.slots are the backups in order ('provider:modelId').
   function fallbackGroup() {
     const f = state.fallbacks;
     if (!f || !state.providers.some((p) => p.on)) return null;
     // The master switch: off leaves only the title, description and switch; on shows the backups and their status.
     const on = !!f.on;
-    const slots = f.slots ?? ['', ''];
+    const slots = (f.slots ?? []).filter(Boolean);
     const limits = (f.limited ?? []).map((x) => el('p', { className: 'why', role: 'status', textContent: x.until
       ? `${x.label} is at its limit until ${new Date(x.until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
       : `${x.label} is at its limit; I'll try it again soon` }));
-    const chain = state.model && slots.some(Boolean) ? `Order: ${[state.model.name, ...slots.filter(Boolean).map(modelName)].join(' → ')}` : null;
-    const row = (i, label) => el('div', { className: 'slot' },
+    const chain = state.model && slots.length ? `Order: ${[state.model.name, ...slots.map(modelName)].join(' → ')}` : null;
+    const row = (spec, i) => el('div', { className: 'slot' },
       el('div', { className: 'setting' },
-        el('span', { id: `lbl-fallback-${i}` }, label),
-        modelSelect(label, `fallback_${i}`, slots[i - 1] ?? '', 'None', (sel) => act(`fallback_${i}:${sel.value}`))),
-      slots[i - 1] ? effortRow(`backup${i}`, slots[i - 1]) : null);
+        el('span', { id: `lbl-fallback-${i}` }, `Backup ${i}`),
+        el('span', { className: 'row-btns' },
+          i > 1 ? link('Move up', () => act(`fallbackup:${i}`), { k: `fallbackup_${i}`, aria: `Move backup ${i} up` }) : null,
+          modelSelect(`Backup ${i}`, `fallback_${i}`, spec, 'Remove', (sel) => act(`fallback_${i}:${sel.value}`)))),
+      effortRow(`backup${i}`, spec));
+    const next = slots.length + 1;
+    const add = slots.length < (f.max ?? 12) ? el('div', { className: 'setting' },
+      el('span', {}, 'Add a backup'),
+      modelSelect('Add a backup', 'fallback_add', '', 'Choose…', (sel) => { if (sel.value) act(`fallback_${next}:${sel.value}`); })) : null;
     return el('div', { className: 'group' },
-      el('div', { className: 'ghead' }, el('p', { className: 'wrap', textContent: 'Up to two, tried in order.' }),
+      el('div', { className: 'ghead' }, el('p', { className: 'wrap', textContent: 'Tried in order.' }),
         on ? limits : null,
         on && f.using ? el('p', { className: 'why', role: 'status', textContent: `Using ${modelName(f.using)} for now` }) : null),
       toggle('Use backup models', 'Switch when a model hits its limit.', on, () => act('backups'), 'backups'),
-      on ? row(1, 'First backup') : null,
-      on ? row(2, 'Second backup') : null,
+      on ? slots.map((spec, i) => row(spec, i + 1)) : null,
+      on ? add : null,
       on && chain ? el('p', { className: 'why wrap', textContent: chain }) : null);
   }
   // Subagents: specialists the chat hands background work to. Each runs on the model picked here; one with no model
