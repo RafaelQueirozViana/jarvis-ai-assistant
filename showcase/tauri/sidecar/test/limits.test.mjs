@@ -1,6 +1,6 @@
 // Usage limits (limits.mjs): spotting a limit, when it resets, and which model is free. Run: npm test
 import assert from 'node:assert/strict';
-import { COOLDOWN, becauseOf, createLimits, firstFree, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
+import { COOLDOWN, becauseOf, createLimits, firstFree, limitKey, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
 
 const now = new Date(2026, 10, 16, 14, 30, 0).getTime(); // 2:30 pm, local
 const HOUR = 3600_000, MIN = 60_000;
@@ -132,5 +132,25 @@ assert.equal(untilWords(new Date(2026, 10, 16, 16, 10).getTime(), now), '4:10 pm
 assert.equal(untilWords(new Date(2026, 10, 16, 9, 5).getTime() + 24 * HOUR, now), 'tomorrow 9:05 am');
 assert.equal(untilWords(new Date(2026, 10, 16, 0, 0).getTime(), now), '12:00 am');
 assert.equal(untilWords(NaN, now), '');
+
+// Gemini's per-minute 429 mentions billing: still a limit, for as long as Google says
+{
+  const body = 'Gemini API error (429): {"error":{"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details.","details":[{"retryDelay":"34s"}]}}';
+  const r = limitFrom(err(body), now);
+  assert.equal(r.kind, 'limit');
+  assert.equal(r.until, now + 34_000);
+  assert.equal(limitFrom(err(body, { resetsAt: (now + 45_000) / 1000 }), now).until, now + 45_000);
+  // The day's allowance: the short retry delay doesn't count
+  const day = limitFrom(err(`${body} "quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"`), now);
+  assert.equal(day.kind, 'limit');
+  assert.ok(day.until > now + 34_000 && day.until <= now + 24 * HOUR);
+}
+assert.equal(limitFrom(err('429 Too Many Requests'), now, { fallbackMs: MIN }).until, now + MIN);
+
+// Gemini and added servers limit one model at a time; a plan's limit and a bad key take the platform
+assert.equal(limitKey('limit', 'gemini', 'gemini-3.6-flash'), 'gemini:gemini-3.6-flash');
+assert.equal(limitKey('limit', 'local', 'local:nvidia/x'), 'local:local:nvidia/x');
+assert.equal(limitKey('auth', 'gemini', 'gemini-3.6-flash'), 'gemini');
+assert.equal(limitKey('limit', 'anthropic', 'claude-haiku-5-5'), 'anthropic');
 
 console.log('limits tests: passed');

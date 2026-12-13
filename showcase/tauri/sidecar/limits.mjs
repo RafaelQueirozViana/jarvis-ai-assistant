@@ -14,6 +14,10 @@ const BUSY = /overloaded|\b529\b|\b503\b|service unavailable|at capacity|capacit
 // Not a limit, but the platform can't be used right now.
 const AUTH = /\b40[13]\b|unauthori[sz]ed|forbidden|invalid[_ ](?:x-)?api[_ -]?key|authentication|not signed in|signed out|token (?:has )?expired|expired token|permission denied/i;
 const MISSING = /\b404\b|model[_ ]not[_ ]found|does not exist|no such model|unknown model|unsupported model|not (?:available|supported) (?:on|for|with) (?:your|this)|no longer (?:available|supported)/i;
+// Google's standard 429 says "check your plan and billing details" even for a per-minute limit: not a credit problem.
+const GOOGLE_QUOTA_BOILERPLATE = /(?:please )?check your plan and billing details/gi;
+// A quota id like GenerateRequestsPerDayPerProjectPerModel-FreeTier: the day's allowance, back at midnight Pacific.
+const GOOGLE_PER_DAY = /PerDay/;
 const DOWN = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN|fetch failed|network error|socket hang up|\b50[024]\b|bad gateway|gateway time-?out|internal server error/i;
 
 // Each error in the chain as text, with the fields that carry the news (status, code…).
@@ -32,6 +36,8 @@ const UNIT = (u) => (/^h/i.test(u) ? HOUR : /^m(?!s|illi)/i.test(u) ? MIN : /^(m
 
 /** When the platform says it resets (epoch ms), or null: a retry-after header, "try again in 20 minutes", "resets 3pm". */
 export function resetAt(err, text, now = Date.now()) {
+  // The model library's own reading of the platform's retry delay (epoch seconds).
+  if (Number.isFinite(err?.resetsAt) && err.resetsAt * 1000 > now) return err.resetsAt * 1000;
   const h = err?.headers ?? err?.response?.headers;
   const ra = (typeof h?.get === 'function' ? h.get('retry-after') : h?.['retry-after']) ?? err?.retryAfter;
   if (ra != null && ra !== '') {
@@ -40,6 +46,8 @@ export function resetAt(err, text, now = Date.now()) {
     const d = Date.parse(String(ra));
     if (Number.isFinite(d)) return d;
   }
+  const g = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(text) ?? /retry in (\d+(?:\.\d+)?)\s*s\b/i.exec(text);
+  if (g) return now + Number(g[1]) * 1000;
   let m = /try again in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b/i.exec(text);
   if (m) return now + Number(m[1]) * UNIT(m[2]);
   m = /retry[- ]after[:=\s]+(\d+)/i.exec(text);
@@ -60,17 +68,39 @@ export function resetAt(err, text, now = Date.now()) {
   return null;
 }
 
+function nextPacificMidnight(now) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    .formatToParts(now).map((x) => [x.type, Number(x.value)]));
+  return now + 24 * HOUR - (p.hour * HOUR + p.minute * MIN + p.second * 1000);
+}
+
+/** Gemini and servers the user added count limits per minute, model by model. */
+export const PER_MINUTE_PLATFORMS = new Set(['gemini', 'local']);
+
+/**
+ * What an error takes out: the one model ('provider:model') or the whole platform. Gemini and added servers limit each
+ * model on its own; a Claude or ChatGPT plan's limit covers the account. A bad key or no credit is always the platform,
+ * except on added servers, which all share the 'local' name but not their keys.
+ */
+export function limitKey(kind, provider, model) {
+  const one = provider === 'local' || kind === 'missing' || (PER_MINUTE_PLATFORMS.has(provider) && (kind === 'limit' || kind === 'busy'));
+  return one ? `${provider}:${model}` : provider;
+}
+
 /**
  * Does this error mean the model can't be used for now? { kind, until } or null for any other error. kind: 'limit' and
  * 'credit' (their quota: `until` is when it resets), 'busy' (overloaded), 'auth' (sign-in or key not working),
  * 'missing' (that model isn't on the account), 'down' (can't be reached). until: epoch ms, kept between 30 s and a day.
  */
-export function limitFrom(err, now = Date.now()) {
-  const text = textOf(err);
+export function limitFrom(err, now = Date.now(), { fallbackMs } = {}) {
+  const text = textOf(err).replace(GOOGLE_QUOTA_BOILERPLATE, '');
   if (!text) return null;
   const kind = CREDIT.test(text) ? 'credit' : LIMIT.test(text) ? 'limit' : BUSY.test(text) ? 'busy' : AUTH.test(text) ? 'auth' : MISSING.test(text) ? 'missing' : DOWN.test(text) ? 'down' : null;
   if (!kind) return null;
-  const at = resetAt(err, text, now) ?? now + COOLDOWN[kind];
+  // A spent daily allowance beats the short retry delay Google sends with it. `fallbackMs`: for platforms whose limits
+  // are per minute, when the error doesn't say how long to wait.
+  const at = kind === 'limit' && GOOGLE_PER_DAY.test(text) ? nextPacificMidnight(now)
+    : resetAt(err, text, now) ?? now + ((kind === 'limit' && fallbackMs) || COOLDOWN[kind]);
   return { kind, until: Math.min(now + 24 * HOUR, Math.max(now + 30_000, at)) };
 }
 
