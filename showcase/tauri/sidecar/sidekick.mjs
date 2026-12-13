@@ -136,6 +136,8 @@ const DEFAULTS = {
   delegate: 'ask', // 'ask': hand work to subagents only when they ask for an agent or background work; 'auto': also by itself
   crew: {}, // the model picked for each specialist ('provider:model'); one with none follows hybrid models if they are on
   backups: false, // the master switch for backup models when one is at its limit or unavailable
+  saver: true, // Save tokens: a shorter history, one screenshot, old results trimmed
+  sideModel: '', // 'provider:modelId' for memory, summaries and skills ('' = automatic)
   fallbacks: [], // backup models, in order (as many as they like, up to MAX_BACKUPS), for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
@@ -974,9 +976,13 @@ let session = null;
 // Requests (and reminders due at launch) wait for it, so they continue it instead of starting a new one.
 const resumed = loadLatestSession().then((s) => { if (s && !session) session = s; }).catch((e) => console.error('resume', e));
 const BUDGET_CAP = 120_000;
+// With Save tokens on: free plans count tokens per minute, and the whole history goes with every call.
+const SAVER_CAP = 32_000;
+// Gemini's cheap model for memory and summaries when they're left on Automatic: its own quota, not the chat's.
+const SAVER_SIDE_MODEL = 'gemini-3.1-flash-lite';
 // Tokens per request: kept tight for a quick reply out loud. The ChatGPT plan has its own windows (accountId).
 let credsAccountId;
-const requestBudget = () => Math.min(config.lite ? LITE_BUDGET : BUDGET_CAP, getContextWindow(config.model, { provider: config.provider, ...(agentRoute === 'api' && credsAccountId ? { accountId: credsAccountId } : {}) }) * 0.5);
+const requestBudget = () => Math.min(config.lite ? LITE_BUDGET : config.saver ? SAVER_CAP : BUDGET_CAP, getContextWindow(config.model, { provider: config.provider, ...(agentRoute === 'api' && credsAccountId ? { accountId: credsAccountId } : {}) }) * 0.5);
 // Claude Code's session for this conversation, so a rebuilt agent continues it instead of starting over.
 let ccResume = null;
 const claudeCode = claudeCodeInstaller({
@@ -1052,7 +1058,7 @@ function makeAgent(cc) {
     tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools,
     maxTurns: config.lite ? LITE_TURNS : 24,
     transformContext: (msgs, o) => {
-      const fitted = fitContext(msgs, { budgetTokens: requestBudget(), force: o?.force });
+      const fitted = fitContext(msgs, { budgetTokens: requestBudget(), force: o?.force, saver: config.saver });
       // Fresh live block every call, on the newest user message; older copies are dropped.
       const out = withLive(fitted);
       touchFacts(lastFactIds);
@@ -1216,7 +1222,7 @@ function maybeCompact() {
   compacting = (async () => {
     try {
       const facts = listFacts();
-      const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(plan.folded, userName, stripNote), name: userName }) });
+      const { text, model } = await sideShot({ system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(plan.folded, userName, stripNote), name: userName }) });
       const out = parseBrain(text, { knownIds: facts.map((f) => f.id), wantSummary: true });
       const learned = await learnFacts(out.facts);
       if (s !== session) { logLine('compact_dropped', { session: s.id, why: 'new conversation' }); return; }
@@ -1244,6 +1250,28 @@ function applyPendingFold() {
 async function sideRoute() {
   return { provider: config.provider, model: config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING };
 }
+/** The separate model for memory, summaries and skills, if there is one to use now. */
+async function cheapRoute() {
+  if (onThisComputer()) return null; // what's said to a model on this computer isn't sent anywhere else
+  const auto = config.saver && config.provider === 'gemini' ? `gemini:${SAVER_SIDE_MODEL}` : '';
+  const pick = parseSpec(config.sideModel || auto);
+  if (!pick || !runnableSpec(pick.provider, pick.model) || limits.isLimited(pick.provider) || limits.isLimited(pick.spec)) return null;
+  const { provider, model } = pick;
+  return { provider, model, cc: await claudeCodeRoute(provider), credsFor: (m) => credsFor(provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING };
+}
+/** One side call: on the separate model first, else (or if that fails) on the chat's. */
+async function sideShot(call) {
+  const cheap = await cheapRoute().catch(() => null);
+  if (cheap) {
+    try { return await oneShot({ ...cheap, ...call }); }
+    catch (e) {
+      const lim = limitFrom(e, Date.now(), { fallbackMs: PER_MINUTE_PLATFORMS.has(cheap.provider) ? 60_000 : undefined });
+      if (lim) limits.mark(limitKey(lim.kind, cheap.provider, cheap.model), lim.until, lim.kind);
+      logLine('side_model_failed', { model: cheap.model, error: String(e?.message ?? e).slice(0, 200) });
+    }
+  }
+  return oneShot({ ...(await sideRoute()), ...call });
+}
 async function learnFacts(facts) {
   const added = [];
   for (const f of facts) {
@@ -1262,8 +1290,7 @@ async function memoryPassNow(s, why) {
   if (!config.model || !transcript(messages, userName, stripNote).trim()) return [];
   const t0 = Date.now();
   try {
-    const sideRouted = await sideRoute();
-    const out = await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) });
+    const out = await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => sideShot(o) });
     const model = out.model;
     const learned = await learnFacts(out.facts);
     logLine('memory', { why, session: s.id, model, ms: Date.now() - t0, facts: learned.length, replaced: out.facts.filter((f) => f.replaces).length });
@@ -1295,7 +1322,7 @@ async function runLearn(why) {
   const t0 = Date.now();
   try {
     const used = p.used.map((n) => readSkill(n)).filter(Boolean);
-    const { text, model } = await oneShot({ ...(await sideRoute()), system: skillPrompt(userName), text: skillInput({ index: skillIndex(), used, turns: transcript(p.messages, userName, stripNote).slice(-12_000) }) });
+    const { text, model } = await sideShot({ system: skillPrompt(userName), text: skillInput({ index: skillIndex(), used, turns: transcript(p.messages, userName, stripNote).slice(-12_000) }) });
     const k = parseSkill(text);
     if (!k) { logLine('skill_learn', { why, model, ms: Date.now() - t0, saved: false }); return; }
     const s = await saveSkill(k); // checkSkill and key scrubbing happen here; an unsafe one throws
@@ -2397,7 +2424,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: (config.fallbacks ?? []).filter((s) => parseSpec(s)), max: MAX_BACKUPS, limited: limits.list().filter((l) => isQuota(l.kind) || l.kind === 'busy').map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.slice(l.key.indexOf(':') + 1)), until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, saver: !!config.saver, sideModel: config.sideModel ?? '', hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: (config.fallbacks ?? []).filter((s) => parseSpec(s)), max: MAX_BACKUPS, limited: limits.list().filter((l) => isQuota(l.kind) || l.kind === 'busy').map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.slice(l.key.indexOf(':') + 1)), until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -2736,6 +2763,12 @@ async function onMenu(id, via) {
   else if (id === 'syncstop') { config.syncDir = ''; syncKey = null; syncAllowOnce = false; if (config.syncKeySaved) { await secrets.delete(SYNC_KEY).catch(() => {}); config.syncKeySaved = false; } saveConfig(); syncInfo = { at: null, error: null }; menu(); say('Stopped syncing. Everything stays on this computer, and the folder copy is left as it was.', 'happy'); }
   else if (id === 'gamemode' && HANDS_OK) { config.gameSidebar = config.gameSidebar === false; saveConfig(); menu(); gameModeTick().catch(() => {}); }
   else if (id === 'sound') { config.sound = !config.sound; saveConfig(); ui({ kind: 'sound', on: config.sound }); voiceConfig(); menu(); }
+  else if (id === 'saver') { config.saver = !config.saver; saveConfig(); menu(); }
+  else if (id.startsWith('sidemodel:')) {
+    const spec = id.slice(10), h = parseSpec(spec);
+    if (spec && !(h && runnableSpec(h.provider, h.model))) return;
+    config.sideModel = spec; saveConfig(); menu();
+  }
   else if (id === 'lite') {
     config.lite = !config.lite; saveConfig(); agentStale = true; menu();
     say(config.lite ? 'Lite mode on. I\'ll stick to talking, your list, opening things and web search.' : 'Lite mode off. Everything\'s back on.', 'happy');

@@ -608,7 +608,11 @@
     return [head, tabPanel('model-panel', t, ...(t === 'hybrid' ? [hybrid] : t === 'crew' ? [crew] : t === 'backups' ? [backups] : [group(null, 'Which AI answers you.', null,
       select ?? el('p', { className: 'empty', textContent: 'Sign in on the Accounts tab first.' }),
       effortRow('default', model, true),
-      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite'))]))];
+      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite'),
+      toggle('Save tokens', 'Short history and one screenshot.', state.saver, () => act('saver'), 'saver'),
+      on.length ? el('div', { className: 'setting' },
+        el('span', {}, 'Memory model', el('small', { textContent: 'For memory and summaries.' })),
+        modelSelect('Memory model', 'sidemodel', state.sideModel ?? '', 'Automatic', (sel) => act(`sidemodel:${sel.value}`))) : null)]))];
   }
   // Hybrid models: a fast default for chatting, and the jobs that switch to a model picked here, then back. Shown once
   // an account is signed in. Each job's value is '' (the default model) or 'provider:modelId'.

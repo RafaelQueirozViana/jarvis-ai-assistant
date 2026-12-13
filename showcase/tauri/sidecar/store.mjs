@@ -134,13 +134,18 @@ const OLD_READ = "[The full list of this window's controls was shown for an earl
 const textOfResult = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : '');
 
 const KEEP_SHOTS = 3;
+// Saving tokens: one screenshot, and long tool results from earlier requests keep only their start.
+const OLD_RESULT_MAX = 1500, OLD_RESULT_KEPT = 600;
+const CUT = '\n[The rest of this result was from an earlier request and has been trimmed to save space.]';
+const shorten = (text) => (text.length > OLD_RESULT_MAX ? `${text.slice(0, OLD_RESULT_KEPT)}${CUT}` : text);
+const shortenResult = (c) => (typeof c === 'string' ? shorten(c) : Array.isArray(c) ? c.map((p) => (p?.type === 'text' ? { ...p, text: shorten(p.text) } : p)) : c);
 /**
  * Before each model call. Window reads from before the newest request collapse to a line, and only the
  * newest three image-bearing messages keep their images (older ones collapse to a line), so an older
  * message changes at most once and the prompt cache keeps hitting. If the history is over budget, the
  * oldest exchanges are dropped (cutting at a user message so tool calls stay paired).
  */
-export function fitContext(messages, { budgetTokens, force = false }) {
+export function fitContext(messages, { budgetTokens, force = false, saver = false }) {
   // Images come from screenshot tool results and from area snaps in the user's own message.
   const hasImage = (m) => m.role === 'tool'
     ? m.content.some((r) => Array.isArray(r.content) && r.content.some((p) => p?.type === 'image'))
@@ -148,7 +153,7 @@ export function fitContext(messages, { budgetTokens, force = false }) {
   const isRequest = (m) => m.role === 'user' && (typeof m.content === 'string' || m.content.some((p) => p?.type === 'text'));
   let current = -1;
   messages.forEach((m, i) => { if (isRequest(m)) current = i; });
-  const keepImg = new Set(messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0).slice(-KEEP_SHOTS));
+  const keepImg = new Set(messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0).slice(saver ? -1 : -KEEP_SHOTS));
   const names = new Map();
   for (const m of messages) if (m.role === 'assistant' && Array.isArray(m.content)) for (const p of m.content) if (p?.type === 'tool_call') names.set(p.id, p.name);
   let out = messages.map((m, i) => {
@@ -156,6 +161,7 @@ export function fitContext(messages, { budgetTokens, force = false }) {
     if (m.role === 'tool' && old && m.content.some((r) => READ_TOOLS.has(names.get(r.toolCallId)))) {
       m = { ...m, content: m.content.map((r) => (READ_TOOLS.has(names.get(r.toolCallId)) ? { ...r, content: `${textOfResult(r.content).split('\n')[0]}\n${OLD_READ}` } : r)) };
     }
+    if (saver && old && m.role === 'tool') m = { ...m, content: m.content.map((r) => ({ ...r, content: shortenResult(r.content) })) };
     if (keepImg.has(i) || !hasImage(m)) return m;
     if (m.role === 'tool') return { ...m, content: m.content.map((r) => ({ ...r, content: stripImages(r.content) })) };
     return { ...m, content: stripImages(m.content) };
